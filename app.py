@@ -11,7 +11,7 @@ import tempfile
 import threading
 import zipfile
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 import cv2
@@ -143,27 +143,93 @@ def _photo_path_for_api(path: Path) -> str:
         return str(path.resolve().relative_to(PROJECT_ROOT.resolve())).replace("\\", "/")
 
 
-def _list_event_photos() -> list[tuple[Path, str, os.stat_result]]:
-    """Scan EVENT_PHOTOS_DIR for valid images, sorted newest-first with deterministic tie-breaking."""
-    if not EVENT_PHOTOS_DIR.exists():
+def _metadata_relative_photo_path(raw_path: object) -> str | None:
+    """Normalize a metadata photo_path to a safe POSIX path relative to EVENT_PHOTOS_DIR."""
+    if not isinstance(raw_path, str):
+        return None
+    normalized = raw_path.strip().replace("\\", "/")
+    if not normalized or "\x00" in normalized:
+        return None
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    if normalized.startswith("data/event_photos/"):
+        relative = normalized[len("data/event_photos/"):]
+    elif normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
+        try:
+            relative = Path(raw_path).resolve().relative_to(EVENT_PHOTOS_DIR.resolve()).as_posix()
+        except (OSError, ValueError):
+            return None
+    else:
+        relative = normalized
+    pure = PurePosixPath(relative)
+    if (
+        not pure.parts
+        or pure.is_absolute()
+        or any(part in ("", ".", "..") or ":" in part for part in pure.parts)
+        or pure.suffix.lower() not in IMAGE_SUFFIXES
+    ):
+        return None
+    return pure.as_posix()
+
+
+def _list_metadata_photos() -> list[tuple[Path, str, os.stat_result]]:
+    """Fallback gallery listing from storage/metadata.json when local EVENT_PHOTOS_DIR is empty."""
+    metadata_path = STORAGE_DIR / "metadata.json"
+    try:
+        if not metadata_path.is_file():
+            return []
+        stat = metadata_path.stat()
+        with metadata_path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, json.JSONDecodeError):
         return []
-    album_root = EVENT_PHOTOS_DIR.resolve()
-    items: list[tuple[Path, str, os.stat_result]] = []
-    for path in EVENT_PHOTOS_DIR.rglob("*"):
-        if path.suffix.lower() not in IMAGE_SUFFIXES:
+
+    if isinstance(payload, dict) and isinstance(payload.get("metadata"), dict):
+        payload = payload["metadata"]
+    if not isinstance(payload, dict):
+        return []
+
+    seen: dict[str, int] = {}
+    for key, item in payload.items():
+        if not isinstance(item, dict):
+            continue
+        relative = _metadata_relative_photo_path(item.get("photo_path"))
+        if relative is None:
             continue
         try:
-            resolved = path.resolve()
-            resolved.relative_to(album_root)
-            if not resolved.is_file() or resolved.suffix.lower() not in IMAGE_SUFFIXES:
+            order_id = int(key)
+        except (TypeError, ValueError):
+            order_id = -1
+        previous = seen.get(relative)
+        if previous is None or order_id > previous:
+            seen[relative] = order_id
+
+    ordered = sorted(seen.items(), key=lambda entry: (-entry[1], entry[0]))
+    return [(EVENT_PHOTOS_DIR / relative, relative, stat) for relative, _ in ordered]
+
+
+def _list_event_photos() -> list[tuple[Path, str, os.stat_result]]:
+    """Scan EVENT_PHOTOS_DIR for valid images, falling back to storage/metadata.json if empty."""
+    items: list[tuple[Path, str, os.stat_result]] = []
+    if EVENT_PHOTOS_DIR.exists():
+        album_root = EVENT_PHOTOS_DIR.resolve()
+        for path in EVENT_PHOTOS_DIR.rglob("*"):
+            if path.suffix.lower() not in IMAGE_SUFFIXES:
                 continue
-            stat = resolved.stat()
-        except (OSError, ValueError):
-            continue
-        relative = path.relative_to(EVENT_PHOTOS_DIR).as_posix()
-        items.append((path, relative, stat))
-    items.sort(key=lambda item: (-item[2].st_mtime_ns, item[1]))
-    return items
+            try:
+                resolved = path.resolve()
+                resolved.relative_to(album_root)
+                if not resolved.is_file() or resolved.suffix.lower() not in IMAGE_SUFFIXES:
+                    continue
+                stat = resolved.stat()
+            except (OSError, ValueError):
+                continue
+            relative = path.relative_to(EVENT_PHOTOS_DIR).as_posix()
+            items.append((path, relative, stat))
+    if items:
+        items.sort(key=lambda item: (-item[2].st_mtime_ns, item[1]))
+        return items
+    return _list_metadata_photos()
 
 
 def _thumbnail_cache_dirs() -> tuple[Path, Path]:
@@ -272,6 +338,31 @@ def list_photos(
     }
 
 
+def _render_thumbnail_image(image: np.ndarray, w: int) -> bytes:
+    """Resize a BGR image so its longest edge is at most w (never upscaling) and encode as JPEG."""
+    if image is None or image.size == 0:
+        raise HTTPException(status_code=422, detail="Không thể đọc tệp ảnh.")
+    height, width = image.shape[:2]
+    longest = max(height, width)
+    if longest > w:
+        scale = w / longest
+        new_width = min(w, max(1, int(round(width * scale))))
+        new_height = min(w, max(1, int(round(height * scale))))
+        image = cv2.resize(image, (new_width, new_height), interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    if not ok:
+        raise HTTPException(status_code=500, detail="Không thể tạo ảnh thu nhỏ.")
+    return encoded.tobytes()
+
+
+def _render_thumbnail_bytes(contents: bytes, w: int) -> bytes:
+    """Decode raw image bytes (e.g. from remote/Blob storage) and encode a resized JPEG thumbnail."""
+    if not contents:
+        raise HTTPException(status_code=422, detail="Không thể đọc tệp ảnh.")
+    image = cv2.imdecode(np.frombuffer(contents, dtype=np.uint8), cv2.IMREAD_COLOR)
+    return _render_thumbnail_image(image, w)
+
+
 @app.get("/thumbnails/{photo_path:path}")
 def get_thumbnail(
     photo_path: str,
@@ -289,19 +380,7 @@ def get_thumbnail(
     jpeg_bytes = _read_thumbnail_cache(cache_key)
     if jpeg_bytes is None:
         image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-        if image is None or image.size == 0:
-            raise HTTPException(status_code=422, detail="Không thể đọc tệp ảnh.")
-        height, width = image.shape[:2]
-        longest = max(height, width)
-        if longest > w:
-            scale = w / longest
-            new_width = min(w, max(1, int(round(width * scale))))
-            new_height = min(w, max(1, int(round(height * scale))))
-            image = cv2.resize(image, (new_width, new_height), interpolation=cv2.INTER_AREA)
-        ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        if not ok:
-            raise HTTPException(status_code=500, detail="Không thể tạo ảnh thu nhỏ.")
-        jpeg_bytes = encoded.tobytes()
+        jpeg_bytes = _render_thumbnail_image(image, w)
         _write_thumbnail_cache(cache_key, jpeg_bytes)
     return Response(
         content=jpeg_bytes,
