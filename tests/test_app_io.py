@@ -2,9 +2,11 @@
 
 import hashlib
 import io
+import os
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,8 +20,8 @@ from src.search_engine import SearchEngine
 from src.vector_store import VectorStore
 
 
-def photo_bytes(value=100):
-    ok, encoded = cv2.imencode(".png", np.full((32, 32, 3), value, dtype=np.uint8))
+def photo_bytes(value=100, width=32, height=32):
+    ok, encoded = cv2.imencode(".png", np.full((height, width, 3), value, dtype=np.uint8))
     assert ok
     return encoded.tobytes()
 
@@ -254,6 +256,220 @@ class AppIOTest(unittest.TestCase):
         self.assertIn("result.download_url", page)
         self.assertIn("photo-score", page)
         self.assertNotIn("__DRIVE_FOLDER_URL__", page)
+
+    def test_list_photos_empty_album_does_not_load_runtime(self):
+        with patch.object(app, "_load_runtime", side_effect=AssertionError("must not load")):
+            response = self.client.get("/photos")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "photos": [],
+                "total": 0,
+                "offset": 0,
+                "limit": 60,
+                "has_more": False,
+            },
+        )
+
+    def test_list_photos_newest_first_tie_breaker_pagination_and_excludes_outside_symlinks(self):
+        outside = self.root / "outside.jpg"
+        outside.write_bytes(photo_bytes(50))
+
+        older = self.album / "older.jpg"
+        older.write_bytes(photo_bytes(60))
+        tie_b = self.album / "sub" / "b_tie.PNG"
+        tie_b.parent.mkdir(parents=True, exist_ok=True)
+        tie_b.write_bytes(photo_bytes(70))
+        tie_a = self.album / "a_tie.jpg"
+        tie_a.write_bytes(photo_bytes(80))
+        newest = self.album / "nhóm một" / "newest__abc123.jpeg"
+        newest.parent.mkdir(parents=True, exist_ok=True)
+        newest.write_bytes(photo_bytes(90))
+
+        # Non-image, outside symlink, and broken symlink must all be skipped.
+        (self.album / "notes.txt").write_text("ignore me", encoding="utf-8")
+        escape_link = self.album / "escape.jpg"
+        escape_link.symlink_to(outside)
+        broken_link = self.album / "broken.jpg"
+        broken_link.symlink_to(self.album / "does-not-exist.jpg")
+
+        os.utime(older, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+        os.utime(tie_a, ns=(1_700_000_100_000_000_000, 1_700_000_100_000_000_000))
+        os.utime(tie_b, ns=(1_700_000_100_000_000_000, 1_700_000_100_000_000_000))
+        os.utime(newest, ns=(1_700_000_200_000_000_000, 1_700_000_200_000_000_000))
+
+        with patch.object(app, "_load_runtime", side_effect=AssertionError("must not load")):
+            page1 = self.client.get("/photos", params={"offset": 0, "limit": 2})
+            page2 = self.client.get("/photos", params={"offset": 2, "limit": 2})
+            page3 = self.client.get("/photos", params={"offset": 4, "limit": 2})
+
+        self.assertEqual(page1.status_code, 200)
+        data1 = page1.json()
+        self.assertEqual(data1["total"], 4)
+        self.assertEqual(data1["offset"], 0)
+        self.assertEqual(data1["limit"], 2)
+        self.assertTrue(data1["has_more"])
+        self.assertEqual(
+            [item["photo_path"] for item in data1["photos"]],
+            [
+                "data/event_photos/nhóm một/newest__abc123.jpeg",
+                "data/event_photos/a_tie.jpg",
+            ],
+        )
+
+        first = data1["photos"][0]
+        self.assertEqual(first["filename"], "newest__abc123.jpeg")
+        self.assertEqual(first["photo_url"], "/event-photos/nh%C3%B3m%20m%E1%BB%99t/newest__abc123.jpeg")
+        self.assertEqual(first["thumbnail_url"], "/thumbnails/nh%C3%B3m%20m%E1%BB%99t/newest__abc123.jpeg")
+        self.assertEqual(first["download_url"], "/downloads/photo/nh%C3%B3m%20m%E1%BB%99t/newest__abc123.jpeg")
+        parsed_ts = datetime.fromisoformat(first["modified_at"])
+        self.assertEqual(parsed_ts.tzinfo, timezone.utc)
+
+        data2 = page2.json()
+        self.assertEqual(data2["total"], 4)
+        self.assertEqual(data2["offset"], 2)
+        self.assertEqual(data2["limit"], 2)
+        self.assertFalse(data2["has_more"])
+        self.assertEqual(
+            [item["photo_path"] for item in data2["photos"]],
+            [
+                "data/event_photos/sub/b_tie.PNG",
+                "data/event_photos/older.jpg",
+            ],
+        )
+
+        data3 = page3.json()
+        self.assertEqual(data3["photos"], [])
+        self.assertEqual(data3["total"], 4)
+        self.assertFalse(data3["has_more"])
+
+    def test_list_photos_query_validation(self):
+        self.assertEqual(self.client.get("/photos", params={"offset": -1}).status_code, 422)
+        self.assertEqual(self.client.get("/photos", params={"limit": 0}).status_code, 422)
+        self.assertEqual(self.client.get("/photos", params={"limit": 201}).status_code, 422)
+
+    def test_search_returns_thumbnail_url_and_matches_list_photos_ids(self):
+        self.indexed_photo("event/IMG_001__abc123def456.jpg", photo_bytes(120, width=800, height=400))
+        listed = self.client.get("/photos").json()["photos"]
+        searched = self.client.post(
+            "/search",
+            files={"file": ("selfie.png", photo_bytes(), "image/png")},
+        )
+        self.assertEqual(searched.status_code, 200)
+        matches = searched.json()["matches"]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(matches[0]["photo_path"], listed[0]["photo_path"])
+        self.assertEqual(matches[0]["photo_url"], listed[0]["photo_url"])
+        self.assertEqual(matches[0]["thumbnail_url"], listed[0]["thumbnail_url"])
+        self.assertEqual(matches[0]["download_url"], listed[0]["download_url"])
+
+        thumb = self.client.get(matches[0]["thumbnail_url"])
+        self.assertEqual(thumb.status_code, 200)
+        self.assertEqual(thumb.headers["content-type"], "image/jpeg")
+
+    def test_thumbnail_resizes_large_images_and_preserves_small_without_upscaling(self):
+        landscape = self.album / "landscape.png"
+        landscape.write_bytes(photo_bytes(120, width=1600, height=800))
+        portrait = self.album / "portrait.png"
+        portrait.write_bytes(photo_bytes(130, width=600, height=1200))
+        small = self.album / "small.png"
+        small.write_bytes(photo_bytes(140, width=200, height=150))
+
+        with patch.object(app, "_load_runtime", side_effect=AssertionError("must not load")):
+            r_land = self.client.get("/thumbnails/landscape.png", params={"w": 400})
+            r_port = self.client.get("/thumbnails/portrait.png", params={"w": 400})
+            r_small = self.client.get("/thumbnails/small.png", params={"w": 720})
+
+        for resp in (r_land, r_port, r_small):
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers["content-type"], "image/jpeg")
+            self.assertEqual(resp.headers["cache-control"], "public, max-age=86400")
+
+        img_land = cv2.imdecode(np.frombuffer(r_land.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+        img_port = cv2.imdecode(np.frombuffer(r_port.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+        img_small = cv2.imdecode(np.frombuffer(r_small.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(img_land.shape[:2], (200, 400))
+        self.assertEqual(img_port.shape[:2], (400, 200))
+        self.assertEqual(img_small.shape[:2], (150, 200))
+
+    def test_thumbnail_disk_cache_hit_and_invalidation_on_file_update(self):
+        target = self.album / "cached.png"
+        target.write_bytes(photo_bytes(100, width=1000, height=500))
+
+        first = self.client.get("/thumbnails/cached.png", params={"w": 300})
+        self.assertEqual(first.status_code, 200)
+        cache_dir = self.storage / "thumbnails"
+        cached_files = list(cache_dir.glob("*.jpg"))
+        self.assertEqual(len(cached_files), 1)
+
+        with patch.object(app.cv2, "imread", side_effect=AssertionError("should hit disk cache")):
+            second = self.client.get("/thumbnails/cached.png", params={"w": 300})
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.content, first.content)
+
+        # Updating the source file must invalidate the cache key.
+        target.write_bytes(photo_bytes(220, width=500, height=1000))
+        new_mtime = target.stat().st_mtime_ns + 1_000_000_000
+        os.utime(target, ns=(new_mtime, new_mtime))
+        third = self.client.get("/thumbnails/cached.png", params={"w": 300})
+        self.assertEqual(third.status_code, 200)
+        img_third = cv2.imdecode(np.frombuffer(third.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(img_third.shape[:2], (300, 150))
+        self.assertEqual(len(list(cache_dir.glob("*.jpg"))), 2)
+
+    def test_thumbnail_rejects_invalid_missing_traversal_symlink_non_image_and_corrupt(self):
+        outside = self.root / "secret.png"
+        outside.write_bytes(photo_bytes(50))
+        (self.album / "notes.txt").write_text("not an image", encoding="utf-8")
+        (self.album / "corrupt.jpg").write_bytes(b"not valid image bytes")
+        escape_link = self.album / "escape.png"
+        escape_link.symlink_to(outside)
+
+        self.assertEqual(self.client.get("/thumbnails/missing.png").status_code, 404)
+        self.assertEqual(self.client.get("/thumbnails/%2E%2E/%2E%2E/secret.png").status_code, 400)
+        self.assertEqual(self.client.get("/thumbnails/escape.png").status_code, 400)
+        self.assertEqual(self.client.get("/thumbnails/notes.txt").status_code, 400)
+        self.assertEqual(self.client.get("/thumbnails/corrupt.jpg").status_code, 422)
+        self.assertEqual(self.client.get("/thumbnails/corrupt.jpg", params={"w": 119}).status_code, 422)
+        self.assertEqual(self.client.get("/thumbnails/corrupt.jpg", params={"w": 1601}).status_code, 422)
+
+    def test_thumbnail_falls_back_when_storage_dir_is_unwritable(self):
+        target = self.album / "fallback.png"
+        target.write_bytes(photo_bytes(150, width=900, height=600))
+
+        # Make STORAGE_DIR a regular file so STORAGE_DIR / "thumbnails" cannot be created.
+        blocked_storage = self.root / "blocked_storage"
+        blocked_storage.write_text("not a dir", encoding="utf-8")
+        fallback_tmp = self.root / "tmp_fallback"
+        fallback_tmp.mkdir()
+
+        with (
+            patch.object(app, "STORAGE_DIR", blocked_storage),
+            patch.object(app.tempfile, "gettempdir", return_value=str(fallback_tmp)),
+        ):
+            first = self.client.get("/thumbnails/fallback.png", params={"w": 300})
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.headers["content-type"], "image/jpeg")
+            fallback_cache = fallback_tmp / "face_search_thumbnails"
+            self.assertEqual(len(list(fallback_cache.glob("*.jpg"))), 1)
+
+            with patch.object(app.cv2, "imread", side_effect=AssertionError("should hit fallback cache")):
+                second = self.client.get("/thumbnails/fallback.png", params={"w": 300})
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(second.content, first.content)
+
+        # Even if both cache directories fail, the request still succeeds cleanly.
+        blocked_tmp = self.root / "blocked_tmp"
+        blocked_tmp.write_text("not a dir", encoding="utf-8")
+        with (
+            patch.object(app, "STORAGE_DIR", blocked_storage),
+            patch.object(app.tempfile, "gettempdir", return_value=str(blocked_tmp)),
+        ):
+            third = self.client.get("/thumbnails/fallback.png", params={"w": 300})
+            self.assertEqual(third.status_code, 200)
+            self.assertEqual(third.headers["content-type"], "image/jpeg")
 
 
 if __name__ == "__main__":
