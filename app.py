@@ -5,17 +5,19 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import os
 import re
 import tempfile
 import threading
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi import FastAPI, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -134,11 +136,89 @@ def _photo_is_indexed(store: VectorStore, path: Path) -> bool:
     return False
 
 
+def _photo_path_for_api(path: Path) -> str:
+    try:
+        return str(path.relative_to(PROJECT_ROOT)).replace("\\", "/")
+    except ValueError:
+        return str(path.resolve().relative_to(PROJECT_ROOT.resolve())).replace("\\", "/")
+
+
+def _list_event_photos() -> list[tuple[Path, str, os.stat_result]]:
+    """Scan EVENT_PHOTOS_DIR for valid images, sorted newest-first with deterministic tie-breaking."""
+    if not EVENT_PHOTOS_DIR.exists():
+        return []
+    album_root = EVENT_PHOTOS_DIR.resolve()
+    items: list[tuple[Path, str, os.stat_result]] = []
+    for path in EVENT_PHOTOS_DIR.rglob("*"):
+        if path.suffix.lower() not in IMAGE_SUFFIXES:
+            continue
+        try:
+            resolved = path.resolve()
+            resolved.relative_to(album_root)
+            if not resolved.is_file() or resolved.suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            stat = resolved.stat()
+        except (OSError, ValueError):
+            continue
+        relative = path.relative_to(EVENT_PHOTOS_DIR).as_posix()
+        items.append((path, relative, stat))
+    items.sort(key=lambda item: (-item[2].st_mtime_ns, item[1]))
+    return items
+
+
+def _thumbnail_cache_dirs() -> tuple[Path, Path]:
+    return (
+        STORAGE_DIR / "thumbnails",
+        Path(tempfile.gettempdir()) / "face_search_thumbnails",
+    )
+
+
+def _read_thumbnail_cache(cache_key: str) -> bytes | None:
+    filename = f"{cache_key}.jpg"
+    for cache_dir in _thumbnail_cache_dirs():
+        try:
+            cached = cache_dir / filename
+            if cached.is_file():
+                data = cached.read_bytes()
+                if data:
+                    return data
+        except OSError:
+            continue
+    return None
+
+
+def _write_thumbnail_cache(cache_key: str, data: bytes) -> None:
+    filename = f"{cache_key}.jpg"
+    for cache_dir in _thumbnail_cache_dirs():
+        temp_path = None
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(
+                prefix=f".{cache_key}.",
+                suffix=".tmp",
+                dir=str(cache_dir),
+            )
+            temp_path = Path(temp_name)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(temp_path, cache_dir / filename)
+            return
+        except OSError:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+
+
 def _result_for_api(result: dict) -> dict:
     output = dict(result)
     relative = _relative_photo_path(str(result["photo_path"]))
-    output["photo_url"] = "/event-photos/" + quote(relative)
-    output["download_url"] = "/downloads/photo/" + quote(relative)
+    quoted = quote(relative)
+    output["photo_url"] = "/event-photos/" + quoted
+    output["thumbnail_url"] = "/thumbnails/" + quoted
+    output["download_url"] = "/downloads/photo/" + quoted
     return output
 
 
@@ -158,6 +238,76 @@ def _resolve_download_photo(photo_path: str | Path) -> Path:
 
 class PhotoDownloads(BaseModel):
     photos: list[str] = Field(min_length=1)
+
+
+@app.get("/photos")
+def list_photos(
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=60, ge=1, le=200),
+):
+    items = _list_event_photos()
+    total = len(items)
+    page = items[offset : offset + limit]
+    photos = []
+    for path, relative, stat in page:
+        quoted = quote(relative)
+        photos.append(
+            {
+                "photo_path": _photo_path_for_api(path),
+                "photo_url": "/event-photos/" + quoted,
+                "thumbnail_url": "/thumbnails/" + quoted,
+                "download_url": "/downloads/photo/" + quoted,
+                "filename": path.name,
+                "modified_at": datetime.fromtimestamp(
+                    stat.st_mtime, tz=timezone.utc
+                ).isoformat(),
+            }
+        )
+    return {
+        "photos": photos,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(page) < total,
+    }
+
+
+@app.get("/thumbnails/{photo_path:path}")
+def get_thumbnail(
+    photo_path: str,
+    w: int = Query(default=720, ge=120, le=1600),
+):
+    path = _resolve_download_photo(EVENT_PHOTOS_DIR / photo_path)
+    try:
+        stat = path.stat()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Ảnh không còn trong album.") from exc
+    relative = path.relative_to(EVENT_PHOTOS_DIR.resolve()).as_posix()
+    cache_key = hashlib.sha256(
+        f"{relative}\0{stat.st_mtime_ns}\0{stat.st_size}\0{w}".encode("utf-8")
+    ).hexdigest()
+    jpeg_bytes = _read_thumbnail_cache(cache_key)
+    if jpeg_bytes is None:
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if image is None or image.size == 0:
+            raise HTTPException(status_code=422, detail="Không thể đọc tệp ảnh.")
+        height, width = image.shape[:2]
+        longest = max(height, width)
+        if longest > w:
+            scale = w / longest
+            new_width = min(w, max(1, int(round(width * scale))))
+            new_height = min(w, max(1, int(round(height * scale))))
+            image = cv2.resize(image, (new_width, new_height), interpolation=cv2.INTER_AREA)
+        ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if not ok:
+            raise HTTPException(status_code=500, detail="Không thể tạo ảnh thu nhỏ.")
+        jpeg_bytes = encoded.tobytes()
+        _write_thumbnail_cache(cache_key, jpeg_bytes)
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/downloads/photo/{photo_path:path}")
@@ -201,17 +351,10 @@ def download_photos(request: PhotoDownloads):
 @app.get("/", response_class=HTMLResponse)
 def home():
     """Render the event album, Drive import, search, and result downloads."""
-    photos = []
-    for path in EVENT_PHOTOS_DIR.rglob("*"):
-        if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"}:
-            try:
-                photos.append((path.stat().st_mtime_ns, path))
-            except FileNotFoundError:
-                continue
-    photos.sort(key=lambda item: (item[0], item[1].as_posix()), reverse=True)
+    photos = _list_event_photos()
     cards = []
-    for position, (_, path) in enumerate(photos[:24]):
-        url = "/event-photos/" + quote(path.relative_to(EVENT_PHOTOS_DIR).as_posix())
+    for position, (path, relative, _) in enumerate(photos[:24]):
+        url = "/event-photos/" + quote(relative)
         title = html.escape(path.stem.rsplit("__", 1)[0], quote=True)
         badge = '<span class="photo-badge">Mới nhất</span>' if position == 0 else ""
         loading = "eager" if position < 4 else "lazy"
