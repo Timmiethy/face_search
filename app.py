@@ -456,26 +456,25 @@ def get_thumbnail(
             raise
         path = None
 
-    if path is not None:
-        stat = path.stat()
+    if path is None:
+        # Deployed album (Vercel): the original lives on Google Drive only. The
+        # CDN keeps the result (PHOTO_CACHE_CONTROL), so no instance disk cache:
+        # 2,800 photos x 2 widths would outgrow the 512 MB /tmp of one instance.
+        _, contents = _get_remote_photo(relative)
+        jpeg_bytes = _render_thumbnail_bytes(contents, w)
+    else:
+        try:
+            stat = path.stat()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Ảnh không còn trong album.") from exc
         relative = path.relative_to(EVENT_PHOTOS_DIR.resolve()).as_posix()
         cache_key = hashlib.sha256(
             f"{relative}\0{stat.st_mtime_ns}\0{stat.st_size}\0{w}".encode("utf-8")
         ).hexdigest()
-    else:
-        # Deployed album (Vercel): the original lives on Google Drive only.
-        if relative not in _load_drive_photo_map():
-            raise HTTPException(status_code=404, detail="Ảnh không còn trong album.")
-        cache_key = hashlib.sha256(f"drive\0{relative}\0{w}".encode("utf-8")).hexdigest()
-
-    jpeg_bytes = _read_thumbnail_cache(cache_key)
-    if jpeg_bytes is None:
-        if path is not None:
+        jpeg_bytes = _read_thumbnail_cache(cache_key)
+        if jpeg_bytes is None:
             jpeg_bytes = _render_thumbnail_image(cv2.imread(str(path), cv2.IMREAD_COLOR), w)
-        else:
-            _, contents = _get_remote_photo(relative)
-            jpeg_bytes = _render_thumbnail_bytes(contents, w)
-        _write_thumbnail_cache(cache_key, jpeg_bytes)
+            _write_thumbnail_cache(cache_key, jpeg_bytes)
     return Response(
         content=jpeg_bytes,
         media_type="image/jpeg",

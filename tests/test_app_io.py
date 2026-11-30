@@ -522,12 +522,14 @@ class AppIOTest(unittest.TestCase):
         self.assertIn("s-maxage=", first.headers["cache-control"])
         thumb = cv2.imdecode(np.frombuffer(first.content, dtype=np.uint8), cv2.IMREAD_COLOR)
         self.assertEqual(thumb.shape[:2], (200, 300))
-        # The second request reads the instance cache instead of Drive again.
         self.assertEqual(second.content, first.content)
         self.assertEqual(missing.status_code, 404)
         self.assertEqual(original.content, remote)
         self.assertIn("s-maxage=", original.headers["cache-control"])
-        self.assertEqual(download.call_count, 2)
+        # Drive thumbnails rely on the CDN, not the instance disk: nothing is
+        # written to /tmp, and a name outside the album never reaches Drive.
+        self.assertEqual(download.call_count, 3)
+        self.assertFalse((self.storage / "thumbnails").exists())
 
     def test_thumbnail_rejects_invalid_missing_traversal_symlink_non_image_and_corrupt(self):
         outside = self.root / "secret.png"
