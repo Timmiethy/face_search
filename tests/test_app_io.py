@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -470,6 +471,95 @@ class AppIOTest(unittest.TestCase):
             third = self.client.get("/thumbnails/fallback.png", params={"w": 300})
             self.assertEqual(third.status_code, 200)
             self.assertEqual(third.headers["content-type"], "image/jpeg")
+
+
+    def test_list_photos_falls_back_to_metadata_when_album_dir_is_empty(self):
+        metadata = {
+            "0": {"photo_path": "data/event_photos/DSC0001__aaa111.jpg", "bbox": [0, 0, 10, 10]},
+            "1": {"photo_path": "data/event_photos/DSC0001__aaa111.jpg", "bbox": [20, 20, 40, 40]},
+            "2": {"photo_path": "data/event_photos/day2/nhóm một/DSC0002__bbb222.JPG", "bbox": [0, 0, 10, 10]},
+            "3": {"photo_path": "../secret.jpg", "bbox": [0, 0, 10, 10]},
+            "4": {"photo_path": "data/event_photos/notes.txt", "bbox": [0, 0, 10, 10]},
+            "5": {"photo_path": "data/event_photos/DSC0003__ccc333.png", "bbox": [0, 0, 10, 10]},
+        }
+        (self.storage / "metadata.json").write_text(
+            json.dumps(metadata, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        with patch.object(app, "_load_runtime", side_effect=AssertionError("must not load")):
+            page1 = self.client.get("/photos", params={"offset": 0, "limit": 2})
+            page2 = self.client.get("/photos", params={"offset": 2, "limit": 2})
+            home = self.client.get("/")
+
+        self.assertEqual(page1.status_code, 200)
+        data1 = page1.json()
+        self.assertEqual(data1["total"], 3)
+        self.assertTrue(data1["has_more"])
+        self.assertEqual(
+            [item["photo_path"] for item in data1["photos"]],
+            [
+                "data/event_photos/DSC0003__ccc333.png",
+                "data/event_photos/day2/nhóm một/DSC0002__bbb222.JPG",
+            ],
+        )
+        self.assertEqual(
+            data1["photos"][1]["photo_url"],
+            "/event-photos/day2/nh%C3%B3m%20m%E1%BB%99t/DSC0002__bbb222.JPG",
+        )
+        self.assertEqual(
+            data1["photos"][1]["thumbnail_url"],
+            "/thumbnails/day2/nh%C3%B3m%20m%E1%BB%99t/DSC0002__bbb222.JPG",
+        )
+        self.assertEqual(
+            data1["photos"][1]["download_url"],
+            "/downloads/photo/day2/nh%C3%B3m%20m%E1%BB%99t/DSC0002__bbb222.JPG",
+        )
+        parsed_ts = datetime.fromisoformat(data1["photos"][0]["modified_at"])
+        self.assertEqual(parsed_ts.tzinfo, timezone.utc)
+
+        data2 = page2.json()
+        self.assertEqual(data2["total"], 3)
+        self.assertFalse(data2["has_more"])
+        self.assertEqual(
+            [item["photo_path"] for item in data2["photos"]],
+            ["data/event_photos/DSC0001__aaa111.jpg"],
+        )
+
+        # Homepage also reflects the indexed count when local disk is empty.
+        self.assertEqual(home.status_code, 200)
+        self.assertIn('id="album-total">3<', home.text)
+
+    def test_list_photos_supports_wrapped_metadata_and_ignores_corrupt_metadata(self):
+        wrapped = {
+            "metadata": {
+                "0": {"photo_path": "data/event_photos/wrapped.jpg"},
+            }
+        }
+        meta_file = self.storage / "metadata.json"
+        meta_file.write_text(json.dumps(wrapped), encoding="utf-8")
+        resp = self.client.get("/photos")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["total"], 1)
+        self.assertEqual(resp.json()["photos"][0]["photo_path"], "data/event_photos/wrapped.jpg")
+
+        meta_file.write_text("{not valid json", encoding="utf-8")
+        resp_bad = self.client.get("/photos")
+        self.assertEqual(resp_bad.status_code, 200)
+        self.assertEqual(resp_bad.json()["total"], 0)
+
+    def test_render_thumbnail_bytes_resizes_and_rejects_corrupt_input(self):
+        encoded = app._render_thumbnail_bytes(photo_bytes(110, width=1000, height=500), 400)
+        decoded = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(decoded.shape[:2], (200, 400))
+
+        small = app._render_thumbnail_bytes(photo_bytes(110, width=180, height=120), 720)
+        decoded_small = cv2.imdecode(np.frombuffer(small, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(decoded_small.shape[:2], (120, 180))
+
+        with self.assertRaises(app.HTTPException) as ctx:
+            app._render_thumbnail_bytes(b"not-an-image", 400)
+        self.assertEqual(ctx.exception.status_code, 422)
 
 
 if __name__ == "__main__":
