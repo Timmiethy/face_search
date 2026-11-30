@@ -3,7 +3,7 @@
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock, PropertyMock
 
 from src.drive_import import (
     DRIVE_FOLDER_URL,
@@ -15,6 +15,33 @@ from src.drive_import import (
 
 
 class DriveImportTest(unittest.TestCase):
+    def direct_response(self, modified="today", contents=b"new bytes"):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.headers = {"Content-Disposition": "attachment; filename=photo.jpg",
+                            "Last-Modified": modified, "Content-Length": "9"}
+        response.content = contents
+        return response
+
+    def test_unchanged_revision_does_not_read_body(self):
+        response = self.direct_response()
+        type(response).content = PropertyMock(side_effect=AssertionError("body was read"))
+        cache = {"version": ["today", "9", None]}
+        with patch("src.drive_import._download_session.get", return_value=response):
+            self.assertIsNone(download_drive_photo(DrivePhoto("id", "photo.jpg"), cache))
+
+    def test_changed_revision_downloads_new_bytes(self):
+        cache = {"version": ["yesterday", "9", None]}
+        with patch("src.drive_import._download_session.get", return_value=self.direct_response()):
+            self.assertEqual(download_drive_photo(DrivePhoto("id", "photo.jpg"), cache), b"new bytes")
+        self.assertEqual(cache["version"], ["today", "9", None])
+
+    def test_missing_revision_does_not_skip_content(self):
+        cache = {"version": [None, "9", None]}
+        with patch("src.drive_import._download_session.get", return_value=self.direct_response(modified=None)):
+            self.assertEqual(download_drive_photo(DrivePhoto("id", "photo.jpg"), cache), b"new bytes")
+        self.assertIsNone(cache["version"])
+
     def test_lists_all_photos_in_subfolders_without_a_50_or_100_file_cap(self):
         files = [SimpleNamespace(id=str(i), path=f"sub/ảnh {i}.PNG") for i in range(151)]
         files.extend([

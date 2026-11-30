@@ -62,6 +62,7 @@ class AppIOTest(unittest.TestCase):
         for name, value in (
             ("PROJECT_ROOT", self.root), ("EVENT_PHOTOS_DIR", self.album),
             ("STORAGE_DIR", self.storage), ("_runtime", self.runtime),
+            ("_drive_photo_map", None),
         ):
             patcher = patch.object(app, name, value)
             patcher.start()
@@ -73,7 +74,7 @@ class AppIOTest(unittest.TestCase):
         photos = [DrivePhoto(str(i), name) for i, (name, _) in enumerate(contents)]
         by_id = {photo.file_id: value for photo, (_, value) in zip(photos, contents)}
 
-        def download(photo):
+        def download(photo, cache=None):
             value = by_id[photo.file_id]
             if isinstance(value, Exception):
                 raise value
@@ -126,6 +127,34 @@ class AppIOTest(unittest.TestCase):
         self.assertEqual(len(data["failed_photos"]), 2)
         self.assertEqual(len(list(self.album.iterdir())), 2)
         self.assertFalse(any("corrupt" in p.name for p in self.album.iterdir()))
+
+    def test_reimport_skips_no_face_inference_and_does_not_rewrite_index(self):
+        data = [("face.png", photo_bytes()), ("blank.png", photo_bytes(0))]
+        self.import_photos(data)
+        with patch.object(self.encoder, "encode_image", side_effect=AssertionError("encoded again")):
+            with patch.object(self.store, "save", side_effect=AssertionError("saved again")):
+                result = self.import_photos(data).json()
+        self.assertEqual(result["duplicates_skipped"], 2)
+        self.assertEqual(result["failed_photos"], [])
+
+    def test_cached_revision_requires_existing_local_photo_and_index(self):
+        def download(photo, cache):
+            if cache.get("version") == ["revision"]:
+                return None
+            cache["version"] = ["revision"]
+            return photo_bytes()
+        photos = [DrivePhoto("stable-id", "face.png")]
+        with patch.object(app, "list_drive_photos", return_value=photos):
+            with patch.object(app, "download_drive_photo", side_effect=download):
+                self.client.post("/events")
+                with patch.object(self.encoder, "encode_image", side_effect=AssertionError("encoded again")):
+                    self.assertEqual(self.client.post("/events").json()["duplicates_skipped"], 1)
+                # Losing the index must invalidate the remote-revision shortcut.
+                self.store.index.reset()
+                self.store.metadata.clear()
+                result = self.client.post("/events").json()
+                self.assertEqual(result["faces_indexed"], 2)
+                self.assertEqual(result["failed_photos"], [])
 
     def test_recovers_a_photo_saved_without_index_metadata(self):
         contents = photo_bytes()
@@ -201,6 +230,61 @@ class AppIOTest(unittest.TestCase):
                 path = self.root / match["photo_path"]
                 self.assertEqual(bundle.read("anh-cua-ban/" + path.name), path.read_bytes())
 
+    def test_search_and_download_fall_back_to_drive_when_local_photo_is_missing(self):
+        self.store.add_face(
+            self.encoder.vector,
+            r"data\event_photos\remote.png",
+            [0, 0, 10, 10],
+        )
+        remote = photo_bytes(123)
+        with patch.object(
+            app,
+            "_drive_photo_map",
+            {"remote.png": DrivePhoto("remote-id", "remote.png")},
+        ):
+            with patch.object(app, "download_drive_photo", return_value=remote) as download:
+                response = self.client.post(
+                    "/search",
+                    files={"file": ("selfie.png", photo_bytes(), "image/png")},
+                )
+                self.assertEqual(response.status_code, 200)
+                match = response.json()["matches"][0]
+                self.assertEqual(match["photo_url"], "/event-photos/remote.png")
+                self.assertEqual(self.client.get(match["photo_url"]).content, remote)
+                self.assertEqual(self.client.get(match["download_url"]).content, remote)
+                zipped = self.client.post(
+                    "/downloads/zip", json={"photos": [match["photo_path"]]}
+                )
+                self.assertEqual(zipped.status_code, 200)
+                with zipfile.ZipFile(io.BytesIO(zipped.content)) as bundle:
+                    self.assertEqual(bundle.read("anh-cua-ban/remote.png"), remote)
+                self.assertGreaterEqual(download.call_count, 3)
+
+    def test_blob_search_reuses_search_pipeline_and_deletes_query_blob(self):
+        self.indexed_photo("one.png")
+        contents = photo_bytes()
+        with patch.object(app, "_read_query_blob", return_value=contents) as read_blob:
+            with patch.object(app, "_delete_query_blob") as delete_blob:
+                response = self.client.post(
+                    "/search-blob",
+                    json={"pathname": "query/selfie.png", "is_face_crop": False},
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["count"], 1)
+        read_blob.assert_called_once_with("query/selfie.png")
+        delete_blob.assert_called_once_with("query/selfie.png")
+
+    def test_blob_paths_are_restricted_to_query_images(self):
+        for pathname in ("photo.png", "query/../photo.png", "query/selfie.txt"):
+            with self.subTest(pathname=pathname):
+                response = self.client.post("/search-blob", json={"pathname": pathname})
+                self.assertEqual(response.status_code, 400)
+
+    def test_event_import_is_read_only_on_vercel(self):
+        with patch.dict("os.environ", {"VERCEL": "1"}):
+            response = self.client.post("/events")
+        self.assertEqual(response.status_code, 501)
+
     def test_zip_deduplicates_and_preserves_subfolders_unicode_and_names(self):
         first = self.indexed_photo("nhóm một/ảnh.png", photo_bytes(100))
         second = self.indexed_photo("nhóm hai/ảnh.png", photo_bytes(110))
@@ -253,6 +337,9 @@ class AppIOTest(unittest.TestCase):
         self.assertIn(DRIVE_FOLDER_URL, page)
         self.assertNotIn('id="event-files"', page)
         self.assertIn('id="query-file"', page)
+        self.assertIn("/search-blob", page)
+        self.assertIn("/api/blob-upload", page)
+        self.assertNotIn("__BLOB_UPLOAD_ENABLED__", page)
         self.assertIn('id="download-all"', page)
         self.assertIn("result.download_url", page)
         self.assertIn("photo-score", page)

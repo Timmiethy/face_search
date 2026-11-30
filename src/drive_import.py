@@ -7,11 +7,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import gdown
+import requests
 
 
 DRIVE_FOLDER_ID = "1Fw76RVGWqtaKqCVBnDi3TR3oFqOfHLd_"
 DRIVE_FOLDER_URL = f"https://drive.google.com/drive/folders/{DRIVE_FOLDER_ID}"
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
+_download_session = requests.Session()
 
 
 class DriveImportError(RuntimeError):
@@ -48,8 +50,30 @@ def list_drive_photos() -> list[DrivePhoto]:
         ) from exc
 
 
-def download_drive_photo(photo: DrivePhoto) -> bytes:
-    """Download an original into an isolated temp folder and always clean up."""
+def download_drive_photo(photo: DrivePhoto, cache: dict | None = None) -> bytes | None:
+    """Read original bytes, or return None for a validated cached revision."""
+    # Public direct downloads expose a revision without reading the body.
+    # The caller validates the local file/index before supplying a cached version.
+    if cache is not None:
+        try:
+            with _download_session.get(
+                "https://drive.usercontent.google.com/download",
+                params={"id": photo.file_id, "export": "download", "confirm": "t"},
+                stream=True, timeout=(10, 60),
+            ) as response:
+                response.raise_for_status()
+                if "attachment" in response.headers.get("Content-Disposition", ""):
+                    modified = response.headers.get("Last-Modified")
+                    version = [modified, response.headers.get("Content-Length"),
+                               response.headers.get("X-Goog-Hash")]
+                    if modified and cache.get("version") == version:
+                        return None
+                    contents = response.content
+                    cache["version"] = version if modified else None
+                    return contents
+        except requests.RequestException:
+            pass  # Keep gdown's confirmation/permission handling as fallback.
+        cache["version"] = None
     try:
         with TemporaryDirectory(prefix="face-search-drive-") as directory:
             # Never use a remote filename as a local destination.

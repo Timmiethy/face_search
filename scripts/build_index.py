@@ -140,7 +140,14 @@ def main():
     parser.add_argument("--index-path", default="storage/faces.faiss")
     parser.add_argument("--metadata-path", default="storage/metadata.json")
     parser.add_argument("--config", default="storage/best_config.json")
+    parser.add_argument("--sync-drive", action="store_true",
+                        help="Incrementally import the fixed Drive source using the app's cache")
     args = parser.parse_args()
+
+    if args.sync_drive:
+        from app import add_event_photos
+        print(json.dumps(add_event_photos(), ensure_ascii=False, indent=2))
+        return
 
     config = _load_config(Path(args.config))
     det_size = int(config.get("det_size", 640))

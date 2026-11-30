@@ -1,0 +1,12 @@
+data/event_photos/**
+data/queries/**
+tests/**
+codex/**
+scripts/**
+*.md
+.env
+requirements-dev.txt
+node_modules/**
+__pycache__/
+.venv/
+venv/

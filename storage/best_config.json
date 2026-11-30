@@ -2,7 +2,7 @@
   "det_size": 640,
   "det_threshold": 0.3,
   "min_face_size": 0,
-  "similarity_threshold": 0.2,
+  "similarity_threshold": 0.4,
   "raw_similarity_threshold": 0.29,
   "confidence_alpha": 1.0,
   "embedding_dim": 512,

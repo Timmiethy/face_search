@@ -218,9 +218,9 @@ Nguồn duy nhất là thư mục [Database](https://drive.google.com/drive/fold
 3. Xem số ảnh tìm thấy, số ảnh thêm mới, số khuôn mặt và lỗi của từng ảnh nếu có. Mỗi thời điểm chỉ chạy một đợt nhập.
 4. Gallery bên dưới tự cập nhật, hiển thị tối đa 24 ảnh mới nhất, xếp ảnh mới lên trước. Nhấn một ảnh để mở bản gốc.
 
-Ảnh gốc được lưu tại `data/event_photos/`, giữ nguyên nội dung. Toàn bộ đợt nhập dùng encoder, FAISS và cấu hình cũ; index/metadata được lưu một lần sau đợt xử lý. Không cần chạy `build_index.py` sau khi dùng giao diện. Tệp không phải JPG/JPEG/PNG được bỏ qua; lỗi tải/đọc một ảnh được báo riêng và các ảnh khác vẫn tiếp tục. Các tệp tải tạm được tự xóa cả khi có lỗi.
+Ảnh gốc được lưu tại `data/event_photos/`, giữ nguyên nội dung. Toàn bộ đợt nhập dùng encoder, FAISS và cấu hình cũ; index/metadata và cache được lưu mỗi 50 ảnh và cuối đợt, chỉ ghi khi dữ liệu thay đổi. Không cần chạy `build_index.py` sau khi dùng giao diện. Tệp không phải JPG/JPEG/PNG được bỏ qua; lỗi tải/đọc một ảnh được báo riêng và các ảnh khác vẫn tiếp tục. Các tệp tải tạm được tự xóa cả khi có lỗi.
 
-Nhấn nhập lần nữa để lấy ảnh mới trên Drive. Nội dung ảnh đã có và đã lập chỉ mục được bỏ qua, tránh thêm bản sao vector. Ảnh không có khuôn mặt vẫn nằm trong album; lần nhập sau có thể được nhận diện lại vì chưa có embedding. Nhập Drive không xóa ảnh/index cũ khi một ảnh bị gỡ khỏi Drive.
+Nhấn nhập lần nữa để lấy ảnh mới trên Drive. App lưu cache tại `storage/drive_import.json`, đối chiếu phiên bản Drive và file local trước khi bỏ qua ảnh không đổi, không tải nội dung và không embed lại. Khi Drive không cung cấp phiên bản, app tải và so hash như trước. Ảnh không có mặt cũng được ghi nhận theo cấu hình trong `storage/no_faces.json`. Cache chỉ được lưu sau khi index đã lưu thành công; lần đầu sau nâng cấp vẫn cần tải ảnh cũ để tạo cache. Nhập Drive không xóa ảnh/index cũ khi một ảnh bị gỡ hoặc thay thế trên Drive.
 
 ### Tìm ảnh bằng selfie
 
@@ -261,6 +261,14 @@ Nếu không có dòng nào ở trạng thái `Listen`, cổng 8000 không còn 
 Các ví dụ dưới đây dùng PowerShell và chạy tại thư mục gốc. Trên Linux/macOS, thay `.\.venv\Scripts\python.exe` bằng `./.venv/bin/python`.
 
 ### Lập lại index từ ảnh có sẵn
+
+Để nhập/cập nhật từ thư mục Drive cố định, dùng cùng luồng với nút nhập trên UI (bỏ qua ảnh không đổi):
+
+```powershell
+python scripts/build_index.py --sync-drive
+```
+
+Lệnh bên dưới là **rebuild toàn bộ từ ảnh local**, dùng khi cần khôi phục index.
 
 Nếu cần khôi phục index từ ảnh đã lưu tại `data/event_photos/`, chạy:
 

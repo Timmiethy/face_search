@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import io
 import json
 import os
 import re
@@ -18,13 +19,13 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from src.drive_import import (
     DRIVE_FOLDER_URL,
     IMAGE_SUFFIXES,
+    DrivePhoto,
     DriveImportError,
     download_drive_photo,
     list_drive_photos,
@@ -38,18 +39,16 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 EVENT_PHOTOS_DIR = PROJECT_ROOT / "data" / "event_photos"
 MODELS_DIR = PROJECT_ROOT / "models"
 STORAGE_DIR = PROJECT_ROOT / "storage"
-EVENT_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
+BLOB_CLIENT_BUNDLE = PROJECT_ROOT / "static" / "vercel-blob-client.js"
+if os.environ.get("VERCEL") != "1":
+    EVENT_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Face Search")
-app.mount(
-    "/event-photos",
-    StaticFiles(directory=str(EVENT_PHOTOS_DIR)),
-    name="event-photos",
-)
 
 _runtime = None
 _runtime_lock = threading.RLock()
 _import_lock = threading.Lock()
+_drive_photo_map = None
 
 
 def _read_config() -> dict:
@@ -111,7 +110,10 @@ def _decode_upload(contents: bytes):
 
 
 def _relative_photo_path(path: str) -> str:
-    candidate = Path(path)
+    normalized = str(path).replace("\\", "/")
+    if normalized.startswith("data/event_photos/"):
+        return normalized[len("data/event_photos/"):]
+    candidate = Path(normalized)
     if not candidate.is_absolute():
         candidate = PROJECT_ROOT / candidate
     try:
@@ -281,6 +283,7 @@ def _write_thumbnail_cache(cache_key: str, data: bytes) -> None:
 def _result_for_api(result: dict) -> dict:
     output = dict(result)
     relative = _relative_photo_path(str(result["photo_path"]))
+    output["photo_path"] = "data/event_photos/" + relative
     quoted = quote(relative)
     output["photo_url"] = "/event-photos/" + quoted
     output["thumbnail_url"] = "/thumbnails/" + quoted
@@ -300,6 +303,77 @@ def _resolve_download_photo(photo_path: str | Path) -> Path:
     if candidate.suffix.lower() not in IMAGE_SUFFIXES:
         raise HTTPException(status_code=400, detail="Tệp không phải ảnh được hỗ trợ.")
     return candidate
+
+
+def _normalize_photo_key(photo_path: str | Path) -> str:
+    value = str(photo_path).replace("\\", "/").lstrip("/")
+    marker = "data/event_photos/"
+    marker_position = value.lower().find(marker)
+    if marker_position >= 0:
+        value = value[marker_position + len(marker):]
+    parts = value.split("/")
+    if not value or any(part in {"", ".", ".."} for part in parts):
+        raise HTTPException(status_code=400, detail="Đường dẫn ảnh không hợp lệ.")
+    if Path(value).suffix.lower() not in IMAGE_SUFFIXES:
+        raise HTTPException(status_code=400, detail="Tệp không phải ảnh được hỗ trợ.")
+    return "/".join(parts)
+
+
+def _load_drive_photo_map() -> dict[str, DrivePhoto]:
+    global _drive_photo_map
+    if _drive_photo_map is not None:
+        return _drive_photo_map
+    mapping = {}
+    try:
+        payload = json.loads((STORAGE_DIR / "drive_import.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        payload = {}
+    if isinstance(payload, dict):
+        for file_id, record in payload.items():
+            if not isinstance(record, dict) or not record.get("photo_path"):
+                continue
+            relative = _normalize_photo_key(record["photo_path"])
+            mapping.setdefault(relative, DrivePhoto(file_id, Path(relative).name))
+    _drive_photo_map = mapping
+    return mapping
+
+
+def _get_remote_photo(relative: str) -> tuple[DrivePhoto, bytes]:
+    photo = _load_drive_photo_map().get(relative)
+    if photo is None:
+        raise HTTPException(status_code=404, detail="Ảnh không còn trong album.")
+    try:
+        contents = download_drive_photo(photo, {})
+    except DriveImportError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if contents is None:
+        raise HTTPException(status_code=502, detail="Không đọc được ảnh từ Google Drive.")
+    return photo, contents
+
+
+def _photo_response(photo_path: str, as_attachment: bool = False):
+    relative = _normalize_photo_key(photo_path)
+    try:
+        local_path = _resolve_download_photo(EVENT_PHOTOS_DIR / relative)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+    else:
+        if as_attachment:
+            return FileResponse(local_path, filename=local_path.name)
+        return FileResponse(local_path)
+
+    photo, contents = _get_remote_photo(relative)
+    headers = {"Cache-Control": "public, max-age=3600"}
+    if as_attachment:
+        headers["Content-Disposition"] = f'attachment; filename="{photo.name.replace(chr(34), "_")}"'
+    media_type = "image/png" if Path(photo.name).suffix.lower() == ".png" else "image/jpeg"
+    return Response(content=contents, media_type=media_type, headers=headers)
+
+
+@app.get("/event-photos/{photo_path:path}")
+def event_photo(photo_path: str):
+    return _photo_response(photo_path)
 
 
 class PhotoDownloads(BaseModel):
@@ -389,10 +463,66 @@ def get_thumbnail(
     )
 
 
+class BlobSearchRequest(BaseModel):
+    pathname: str = Field(min_length=1, max_length=512)
+    is_face_crop: bool = False
+
+
+def _validate_query_blob_path(pathname: str) -> str:
+    value = str(pathname).replace("\\", "/").lstrip("/")
+    parts = value.split("/")
+    if (
+        not value.startswith("query/")
+        or len(parts) != 2
+        or any(part in {"", ".", ".."} for part in parts)
+        or Path(value).suffix.lower() not in IMAGE_SUFFIXES
+    ):
+        raise HTTPException(status_code=400, detail="Đường dẫn ảnh truy vấn không hợp lệ.")
+    return value
+
+
+def _read_query_blob(pathname: str) -> bytes:
+    try:
+        from vercel.blob.sync import get_blob
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="Blob SDK chưa được cài đặt.") from exc
+    try:
+        return get_blob(pathname, access="private").body
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Không đọc được ảnh truy vấn từ Blob.") from exc
+
+
+def _delete_query_blob(pathname: str) -> None:
+    try:
+        from vercel.blob.sync import delete_blob
+        delete_blob(pathname)
+    except Exception:
+        # The query has already completed; cleanup is best effort and must not
+        # replace a valid retrieval response with a cleanup error.
+        pass
+
+
+@app.post("/blob-delete")
+def delete_query_blob(request: BlobSearchRequest):
+    pathname = _validate_query_blob_path(request.pathname)
+    _delete_query_blob(pathname)
+    return {"status": "ok"}
+
+
+@app.get("/vercel-blob-client.js")
+def vercel_blob_client_script():
+    if not BLOB_CLIENT_BUNDLE.is_file():
+        raise HTTPException(status_code=404, detail="Blob client chưa được build.")
+    return FileResponse(
+        BLOB_CLIENT_BUNDLE,
+        media_type="application/javascript",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
 @app.get("/downloads/photo/{photo_path:path}")
 def download_photo(photo_path: str):
-    path = _resolve_download_photo(EVENT_PHOTOS_DIR / photo_path)
-    return FileResponse(path, filename=path.name)
+    return _photo_response(photo_path, as_attachment=True)
 
 
 def _archive_chunks(archive):
@@ -407,14 +537,30 @@ def _archive_chunks(archive):
 def download_photos(request: PhotoDownloads):
     # Validate the complete selection before creating an archive. Do not silently
     # return an incomplete ZIP when an original has been removed.
-    paths = list(dict.fromkeys(_resolve_download_photo(path) for path in request.photos))
+    references = []
+    for requested_path in dict.fromkeys(request.photos):
+        relative = _normalize_photo_key(requested_path)
+        try:
+            local_path = _resolve_download_photo(EVENT_PHOTOS_DIR / relative)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            if relative not in _load_drive_photo_map():
+                if "data/event_photos/" not in str(requested_path).replace("\\", "/").lower():
+                    raise HTTPException(status_code=400, detail="Đường dẫn ảnh không hợp lệ.")
+                raise HTTPException(status_code=404, detail="Ảnh không còn trong album.")
+            local_path = None
+        references.append((relative, local_path))
     archive = tempfile.TemporaryFile()
     try:
         # JPEG/PNG are already compressed. ZIP_STORED avoids recompressing them.
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
-            for path in paths:
-                relative = path.relative_to(EVENT_PHOTOS_DIR.resolve()).as_posix()
-                bundle.write(path, arcname="anh-cua-ban/" + relative)
+            for relative, local_path in references:
+                if local_path is not None:
+                    bundle.write(local_path, arcname="anh-cua-ban/" + relative)
+                else:
+                    _, contents = _get_remote_photo(relative)
+                    bundle.writestr("anh-cua-ban/" + relative, contents)
         archive.seek(0)
     except Exception:
         archive.close()
@@ -520,7 +666,9 @@ def home():
  </section>
  <footer class="footer"><strong>Amazing race 2026</strong><span>Mỗi khoảnh khắc đều đáng nhớ. Cảm ơn bạn đã cùng chia sẻ.</span></footer>
 </main>
+<script src="/vercel-blob-client.js"></script>
 <script>
+const blobUploadEnabled = __BLOB_UPLOAD_ENABLED__;
 const eventForm = document.querySelector('#event-form');
 const eventStatus = document.querySelector('#event-status');
 const eventUploadButton = document.querySelector('#event-upload-button');
@@ -543,7 +691,7 @@ function setStatus(element, state, message) {
 }
 async function readResponse(response) {
  const data = await response.json().catch(() => null);
- if (!response.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : `Yêu cầu chưa thành công (HTTP ${response.status}). Vui lòng thử lại.`);
+ if (!response.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : typeof data?.error === 'string' ? data.error : `Yêu cầu chưa thành công (HTTP ${response.status}). Vui lòng thử lại.`);
  if (!data) throw new Error('Không đọc được phản hồi. Vui lòng thử lại.');
  return data;
 }
@@ -618,7 +766,6 @@ function resultCard(result, index) {
 searchForm.addEventListener('submit', async event => {
  event.preventDefault();
  if (searchButton.disabled) return;
- const payload = new FormData(searchForm);
  searchButton.disabled = true;
  queryInput.disabled = true;
  searchForm.setAttribute('aria-busy', 'true');
@@ -630,8 +777,31 @@ searchForm.addEventListener('submit', async event => {
  downloadStatus.textContent = '';
  document.querySelector('#results').replaceChildren();
  setStatus(searchStatus, 'pending', 'Đang tìm những khoảnh khắc có bạn…');
+ let uploadedPathname = null;
  try {
-  const data = await readResponse(await fetch('/search', {method: 'POST', body: payload}));
+  let data;
+  const file = queryInput.files[0];
+  if (blobUploadEnabled && typeof window.faceSearchBlobUpload === 'function') {
+   const extension = file.type === 'image/png' ? '.png' : '.jpg';
+   const pathname = `query/selfie-${typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Date.now()}${extension}`;
+   setStatus(searchStatus, 'pending', 'Đang tải ảnh truy vấn an toàn…');
+   const uploaded = await window.faceSearchBlobUpload(pathname, file, {
+    access: 'private',
+    contentType: file.type || 'image/jpeg',
+    handleUploadUrl: '/api/blob-upload',
+    multipart: file.size > 5 * 1024 * 1024,
+    onUploadProgress: ({percentage}) => setStatus(searchStatus, 'pending', `Đang tải ảnh truy vấn… ${Math.round(percentage)}%`),
+   });
+   uploadedPathname = uploaded.pathname;
+   data = await readResponse(await fetch('/search-blob', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({pathname: uploadedPathname, is_face_crop: searchForm.elements.is_face_crop.checked}),
+   }));
+  } else {
+   const payload = new FormData(searchForm);
+   data = await readResponse(await fetch('/search', {method: 'POST', body: payload}));
+  }
   const matches = data.matches || [];
   currentMatches = matches;
   downloadPanel.hidden = matches.length === 0;
@@ -640,6 +810,9 @@ searchForm.addEventListener('submit', async event => {
   resultCount.hidden = false;
   document.querySelector('#results').replaceChildren(...matches.map(resultCard));
  } catch (error) {
+  if (uploadedPathname) {
+   fetch('/blob-delete', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({pathname: uploadedPathname})}).catch(() => {});
+  }
   setStatus(searchStatus, 'error', error.message);
  } finally {
   searchButton.disabled = false;
@@ -677,6 +850,7 @@ document.querySelector('#close-results').addEventListener('click', () => { resul
     return HTMLResponse(
         page.replace("__TOTAL_PHOTOS__", str(len(photos)))
         .replace("__DRIVE_FOLDER_URL__", DRIVE_FOLDER_URL)
+        .replace("__BLOB_UPLOAD_ENABLED__", "true" if os.environ.get("VERCEL") == "1" else "false")
         .replace(
             "__ALBUM_NOTE__",
             '<p class="section-description" style="margin-top:16px">Hiển thị 24 ảnh mới nhất trong album.</p>'
@@ -697,6 +871,11 @@ def health():
 @app.post("/events")
 def add_event_photos():
     """Import the fixed Drive folder in one operation; accept no upload input."""
+    if os.environ.get("VERCEL") == "1":
+        raise HTTPException(
+            status_code=501,
+            detail="Hãy chạy embed/cập nhật index ở máy local rồi deploy lại lên Vercel.",
+        )
     if not _import_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Đang nhập ảnh từ Drive. Vui lòng chờ hoàn tất.")
     try:
@@ -728,9 +907,74 @@ def _import_drive_photos():
     except (FileNotFoundError, RuntimeError, ImportError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    for photo in photos:
+    # Build lookups once instead of scanning the album and all face records
+    # for every downloaded photo. Resolve legacy absolute paths as well.
+    indexed_paths = {
+        (PROJECT_ROOT / item["photo_path"]).resolve()
+        for item in runtime["store"].metadata.values()
+    }
+    existing_photos = {}
+    for path in EVENT_PHOTOS_DIR.iterdir():
+        if path.is_file():
+            existing_photos[path.stem.rsplit("__", 1)[-1] + path.suffix.lower()] = path
+    no_faces_path = STORAGE_DIR / "no_faces.json"
+    config_signature = hashlib.sha256(
+        (STORAGE_DIR / "best_config.json").read_bytes()
+        if (STORAGE_DIR / "best_config.json").is_file() else b""
+    ).hexdigest()
+    try:
+        no_faces_cache = json.loads(no_faces_path.read_text(encoding="utf-8"))
+        no_faces = set(no_faces_cache.get(config_signature, []))
+    except (OSError, ValueError, AttributeError, TypeError):
+        no_faces = set()
+    previous_no_faces = no_faces.copy()
+    cache_path = STORAGE_DIR / "drive_import.json"
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(cache, dict):
+            cache = {}
+    except (OSError, ValueError):
+        cache = {}
+    previous_cache = json.dumps(cache, ensure_ascii=False, sort_keys=True)
+    store_changed = False
+
+    def persist():
+        nonlocal store_changed, previous_no_faces, previous_cache
+        with _runtime_lock:
+            if store_changed or not (STORAGE_DIR / "faces.faiss").is_file():
+                runtime["store"].save(
+                    str(STORAGE_DIR / "faces.faiss"), str(STORAGE_DIR / "metadata.json")
+                )
+                store_changed = False
+            STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+            if no_faces != previous_no_faces:
+                no_faces_path.write_text(
+                    json.dumps({config_signature: sorted(no_faces)}), encoding="utf-8"
+                )
+                previous_no_faces = no_faces.copy()
+            serialized = json.dumps(cache, ensure_ascii=False, sort_keys=True)
+            if serialized != previous_cache:
+                cache_path.write_text(serialized, encoding="utf-8")
+                previous_cache = serialized
+
+    for number, photo in enumerate(photos):
+        if number and number % 50 == 0:
+            persist()
         try:
-            contents = download_drive_photo(photo)
+            record = dict(cache.get(photo.file_id, {}))
+            cached_path = PROJECT_ROOT / record.get("photo_path", "")
+            if not (
+                cached_path.is_file()
+                and cached_path.resolve().is_relative_to(EVENT_PHOTOS_DIR.resolve())
+                and record.get("stat") == [cached_path.stat().st_size, cached_path.stat().st_mtime_ns]
+                and record.get("config") == config_signature
+                and (cached_path.resolve() in indexed_paths or record.get("no_faces"))
+            ):
+                record = {}
+            contents = download_drive_photo(photo, record)
+            if contents is None:
+                report["duplicates_skipped"] += 1
+                continue
             digest = hashlib.sha256(contents).hexdigest()[:12]
             suffix = Path(photo.name).suffix.lower()
             # Drive allows names that are invalid on Windows. Keep a readable,
@@ -738,40 +982,48 @@ def _import_drive_photos():
             stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(photo.name).stem)
             stem = stem.strip(" .")[:100] or "photo"
             destination = EVENT_PHOTOS_DIR / f"{stem}__{digest}{suffix}"
-            existing = next(iter(EVENT_PHOTOS_DIR.glob(f"*__{digest}{suffix}")), None)
+            existing = existing_photos.get(digest + suffix)
             with _runtime_lock:
-                if existing is not None and _photo_is_indexed(runtime["store"], existing):
+                if existing is not None and (
+                    existing.resolve() in indexed_paths or digest in no_faces
+                ):
                     report["duplicates_skipped"] += 1
-                    continue
-                # Decode/encode before saving so corrupt downloads leave no
-                # broken image in the album. The face pipeline is unchanged.
-                image = _decode_upload(contents)
-                faces = runtime["encoder"].encode_image(image)
-                if existing is not None:
                     destination = existing
-                    report["photos_reindexed"] += 1
                 else:
-                    destination.write_bytes(contents)
-                    report["photos_uploaded"] += 1
-                for face in faces:
-                    runtime["store"].add_face(
-                        face["embedding"],
-                        str(destination.relative_to(PROJECT_ROOT)),
-                        face["bbox"],
-                        face.get("score", 1.0),
-                    )
-                    report["faces_indexed"] += 1
-                if not faces:
-                    report["photos_with_no_faces"] += 1
+                    # Decode/encode before saving so corrupt downloads leave
+                    # no broken image in the album. The face pipeline is unchanged.
+                    image = _decode_upload(contents)
+                    faces = runtime["encoder"].encode_image(image)
+                    if existing is not None:
+                        destination = existing
+                        report["photos_reindexed"] += 1
+                    else:
+                        destination.write_bytes(contents)
+                        report["photos_uploaded"] += 1
+                        existing_photos[digest + suffix] = destination
+                    for face in faces:
+                        runtime["store"].add_face(
+                            face["embedding"],
+                            str(destination.relative_to(PROJECT_ROOT)),
+                            face["bbox"],
+                            face.get("score", 1.0),
+                        )
+                        report["faces_indexed"] += 1
+                        store_changed = True
+                    if faces:
+                        indexed_paths.add(destination.resolve())
+                    if not faces:
+                        report["photos_with_no_faces"] += 1
+                        no_faces.add(digest)
+                cache[photo.file_id] = {
+                    "version": record.get("version"),
+                    "photo_path": str(destination.relative_to(PROJECT_ROOT)),
+                    "stat": [destination.stat().st_size, destination.stat().st_mtime_ns],
+                    "config": config_signature, "no_faces": digest in no_faces,
+                }
         except Exception as exc:
             report["failed_photos"].append({"file": photo.name, "error": str(exc)})
-    # Persist once for the complete import, including successful photos when
-    # another Drive file cannot be downloaded or decoded.
-    with _runtime_lock:
-        runtime["store"].save(
-            str(STORAGE_DIR / "faces.faiss"),
-            str(STORAGE_DIR / "metadata.json"),
-        )
+    persist()
     return report
 
 
@@ -818,3 +1070,18 @@ def search_photo(file: UploadFile, is_face_crop: bool = Form(False)):
     else:
         response["message"] = f"Đã tìm thấy {len(matches)} ảnh phù hợp."
     return response
+
+
+@app.post("/search-blob")
+def search_blob(request: BlobSearchRequest):
+    """Run the unchanged search pipeline after a direct Blob upload."""
+    pathname = _validate_query_blob_path(request.pathname)
+    try:
+        contents = _read_query_blob(pathname)
+        upload = UploadFile(file=io.BytesIO(contents), filename=Path(pathname).name)
+        try:
+            return search_photo(upload, request.is_face_crop)
+        finally:
+            upload.file.close()
+    finally:
+        _delete_query_blob(pathname)
